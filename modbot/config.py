@@ -1,0 +1,46 @@
+"""Settings from environment variables (or a .env file next to the project)."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+def _load_dotenv(path: Path) -> None:
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip())
+
+
+@dataclass
+class Settings:
+    bot_token: str
+    bot_admin_ids: set[int] = field(default_factory=set)
+    database_path: str = "data/modbot.sqlite3"
+    model_path: str = "models/model.json"
+    categories: tuple[str, ...] = ("spam", "rude")
+    save_every: int = 20  # save the model after this many learned examples
+    moderate_admins: bool = False  # score admins' own messages too (handy for a one-person test)
+
+    @classmethod
+    def from_env(cls, dotenv: str | Path = ".env") -> "Settings":
+        _load_dotenv(Path(dotenv))
+        token = os.environ.get("BOT_TOKEN", "")
+        if not token:
+            raise SystemExit("BOT_TOKEN is not set (see .env.example)")
+        ids = {int(x) for x in os.environ.get("BOT_ADMIN_IDS", "").replace(" ", "").split(",") if x}
+        cats = tuple(c for c in os.environ.get("CATEGORIES", "spam,rude").replace(" ", "").split(",") if c)
+        return cls(
+            bot_token=token,
+            bot_admin_ids=ids,
+            database_path=os.environ.get("DATABASE_PATH", "data/modbot.sqlite3"),
+            model_path=os.environ.get("MODEL_PATH", "models/model.json"),
+            categories=cats,
+            moderate_admins=os.environ.get("MODERATE_ADMINS", "0").strip().lower() in ("1", "true", "yes"),
+        )
