@@ -83,9 +83,19 @@ def _candidates(word: str) -> tuple[str, ...]:
     return tuple(out)
 
 
+# Some colloquial forms are absent from pymorphy3. These are spelling
+# candidates only. The classifier still decides whether to flag the text.
+_EXTRA_RU = frozenset("""
+    ебал ебала ебало ебали ебать ебёт ебет ебут ебёшь ебешь
+    ебаный ебаная ебаные ебанутый ебанутая еблан ебланы
+    долбоеб долбоёб долбоебы долбоёбы уебок уёбок уебки уёбки
+    заебал заебала заебали заебать выебал выебали выебать
+""".split())
+
+
 def _known(word: str) -> bool:
     m = _morph()
-    return bool(m and m.word_is_known(word))
+    return word in _EXTRA_RU or bool(m and m.word_is_known(word))
 
 
 @lru_cache(maxsize=20000)
@@ -132,6 +142,24 @@ def is_translit(text: str) -> bool:
 
 def detranslit(text: str) -> tuple[str, bool]:
     """Return (text converted to Cyrillic, whether it was Russian translit)."""
+    if _CYR.search(text):
+        if not re.search(r"[a-zA-Z]{4}", text):
+            return text, False
+        # In mixed messages convert only unambiguous, standalone additions.
+        # Keep English fragments, URLs, Telegram handles and identifiers intact.
+        def mixed(match):
+            chunk = match.group()
+            if _PROTECTED.search(chunk):
+                return chunk
+            def replace(part):
+                word = part.group()
+                if _CAMEL.search(word):
+                    return word
+                candidate, known = translit_word(word)
+                return candidate if known and candidate.lower() in _EXTRA_RU else word
+            return re.sub(r"(?<![\w.])[A-Za-z]{4,16}(?!\w|\.\w)", replace, chunk)
+        result = re.sub(r"\S+", mixed, text)
+        return result, result != text
     if not is_translit(text):
         return text, False
     out = []

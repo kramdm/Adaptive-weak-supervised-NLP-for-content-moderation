@@ -28,19 +28,39 @@ class Settings:
     save_every: int = 20  # save the model after this many learned examples
     moderate_admins: bool = False  # score admins' own messages too (handy for a one-person test)
 
+    emoji_ocr: bool = True
+    ocr_model_path: str = str(Path(__file__).with_name("emoji_letters.pt"))
+    ocr_threshold: float = .90
+
     @classmethod
     def from_env(cls, dotenv: str | Path = ".env") -> "Settings":
-        _load_dotenv(Path(dotenv))
+        env = Path(dotenv)
+        if not env.is_absolute():
+            env = Path(__file__).resolve().parents[1] / env
+        _load_dotenv(env)
+
+        def location(key: str, default: str) -> str:
+            value = os.environ.get(key, default)
+            if value == ":memory:":
+                return value
+            return str((env.parent / Path(value).expanduser()).resolve())
+
         token = os.environ.get("BOT_TOKEN", "")
         if not token:
             raise SystemExit("BOT_TOKEN is not set (see .env.example)")
         ids = {int(x) for x in os.environ.get("BOT_ADMIN_IDS", "").replace(" ", "").split(",") if x}
         cats = tuple(c for c in os.environ.get("CATEGORIES", "spam,rude").replace(" ", "").split(",") if c)
+        threshold = float(os.environ.get("OCR_THRESHOLD", "0.90"))
+        if not 0 <= threshold <= 1:
+            raise ValueError("OCR_THRESHOLD must be between 0 and 1")
         return cls(
+            emoji_ocr=os.environ.get("EMOJI_OCR", "1").strip().lower() in ("1","yes","true","on"),
+            ocr_threshold=threshold,
+            ocr_model_path=location("OCR_MODEL_PATH", str(Path(__file__).with_name("emoji_letters.pt"))),
             bot_token=token,
             bot_admin_ids=ids,
-            database_path=os.environ.get("DATABASE_PATH", "data/modbot.sqlite3"),
-            model_path=os.environ.get("MODEL_PATH", "models/model.json"),
+            database_path=location("DATABASE_PATH", "data/modbot.sqlite3"),
+            model_path=location("MODEL_PATH", "models/model.json"),
             categories=cats,
             moderate_admins=os.environ.get("MODERATE_ADMINS", "0").strip().lower() in ("1", "true", "yes"),
         )

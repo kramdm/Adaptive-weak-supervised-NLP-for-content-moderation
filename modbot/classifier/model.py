@@ -16,19 +16,21 @@ Additions for moderation:
 * incremental learning: ``learn()`` only increments counters, weights are
   derived on the fly, so there is no retraining;
 * label weights (weak supervision from admin actions of different reliability);
-* a joint ``global`` model plus per-chat counters blended by chat experience;
+* a joint ``global`` model plus per-chat counters blended by support for each N-gram;
 * manual rules (fixed weight or block) set by the bot admin;
 * explanations: every score carries the matched N-grams and their contributions;
 * optional lemmatisation (pymorphy3) and character N-grams: a word that matched
   no word N-gram can still match by its best character N-gram (catches
   misspellings and obfuscation), shown as ``слово (~фрагмент)``;
 * context tokens supplied by the bot (``first_msg``, ``new_member``) become
-  meta tokens ``<first_msg>`` etc. and are learned like any other feature.
+  spam features only. Directed abuse also uses a six-token local score.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import math
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
@@ -36,6 +38,21 @@ from pathlib import Path
 from typing import Iterable
 
 from .normalize import META_PREFIX, tokenize
+from .address import SUPPORT, WEAK_WORDS, directed, protected
+import re
+
+
+def restore_masks(text: str) -> str:
+    """Only match complete, narrowly defined masked words."""
+    text = re.sub(r"[\u200b\u2060\ufeff\u00ad]", "", text)
+    for pattern, word in (
+        (r"[хx](?:\s*[уy]\s*|[ *#•]+)й", "хуй"),
+        (r"б\s*л(?:\s*я\s*|[*#•]+)[тд]\s*ь", "блядь"),
+        (r"п(?:\s*и\s*|[*#•]+)з\s*д\s*[ае]", "пизда"),
+        (r"н\s*а\s*[хx](?:\s*[уy]\s*|[*#•]+)й", "нахуй"),
+    ):
+        text = re.sub(r"(?<!\w)" + pattern + r"(?!\w)", word, text, flags=re.I)
+    return text
 
 OK = "ok"
 # A partial label "not_<category>" says only "this is not <category>", nothing about the others:
@@ -139,7 +156,7 @@ class NgramModel:
             self.categories.append(name)
 
     def tokens(self, text: str, context: Iterable[str] = ()) -> list[str]:
-        return tokenize(text, self.lemmatize, self.deobfuscate) + [f"<{c}>" for c in context]
+        return tokenize(restore_masks(text), self.lemmatize, self.deobfuscate) + [f"<{c}>" for c in context]
 
     def char_grams(self, token: str) -> list[Gram]:
         if not self.char_n or token.startswith(META_PREFIX) or len(token) < self.char_n - 1:
@@ -173,10 +190,14 @@ class NgramModel:
         contribution of this chat to the joint model; ``share=False`` keeps the
         example in the chat's own counters only.
         """
+        if not math.isfinite(weight) or not math.isfinite(trust) or not math.isfinite(weight * trust):
+            raise ValueError("Non-finite feedback weight or trust")
         if weight <= 0:
             return
         self.add_category(label)
-        grams = self.ngrams(self.tokens(text, context))
+        grams = self.ngrams(self.tokens(text, () if label in ("rude", "not_rude") else context))
+        if not grams:
+            return
         scopes: list[tuple[str, float]] = []
         if share and trust > 0:
             scopes.append((GLOBAL, weight * trust))
@@ -193,11 +214,17 @@ class NgramModel:
     def it(self, category: str) -> float:
         return self.category_inclusion.get(category, self.inclusion_threshold)
 
+    @staticmethod
+    def _support(cell: dict[str, float], category: str) -> float:
+        return sum(v for label, v in cell.items() if not label.startswith(NOT) or label == NOT + category)
+
     def _fcr(self, scope: str, gram: Gram, category: str, cut: bool = True) -> float | None:
         cell = self.counts.get(scope, {}).get(gram)
         if not cell:
             return None
-        total = sum(v for label, v in cell.items() if not label.startswith(NOT) or label == NOT + category)
+        total = self._support(cell, category)
+        if total <= 0:  # only partial labels for unrelated categories
+            return None
         smoothing = self.smoothing
         if scope == GLOBAL:
             if total < self.min_count:
@@ -218,9 +245,23 @@ class NgramModel:
             return (wg or 0.0, "global")
         # A chat's own counters hold explicit admin decisions, so they use the base IT, not the stricter
         # per-category one that filters noise out of the joint model.
+        # One chat label is weak supervision for every fragment of a sentence.
+        # Preserve existing global evidence, and keep negative feedback active.
+        if category == "rude" and wl > 0 and not wg:
+            local = self.counts[str(chat_id)][gram]
+            if local.get(category, 0) < 2:
+                return 0.0, "chat"
         if wg is None:  # the joint model has no (or too little) data on it: the chat's own decisions rule
             return (wl if wl >= self.inclusion_threshold else 0.0), "chat"
-        k = self.experience.get(str(chat_id), 0.0)
+        # Do not turn a locally confirmed feature off just because its global
+        # count reached min_count before it overcame global smoothing.
+        global_cell = self.counts[GLOBAL][gram]
+        if wl >= self.inclusion_threshold and global_cell.get(category, 0) >= (
+            self.it(category) * self._support(global_cell, category)
+        ) and wl >= wg:
+            return wl, "chat"
+        # Unrelated feedback must not change the blend for this feature.
+        k = self._support(self.counts[str(chat_id)][gram], category)
         alpha = k / (k + self.chat_prior)
         w = (1 - alpha) * wg + alpha * wl
         if w < self.inclusion_threshold:  # the blend must also pass IT
@@ -233,7 +274,9 @@ class NgramModel:
         if length == 0:
             return CategoryScore(category, 0.0)
         masked = [False] * length
+        excluded = protected(tokens) if category == "rude" else set()
         raw = 0.0
+        addressed = 0.0
         matches: list[Match] = []
         for n in range(min(self.max_n, length), 0, -1):
             for i in range(length - n + 1):
@@ -241,16 +284,47 @@ class NgramModel:
                     continue
                 gram = tuple(tokens[i : i + n])
                 w, source = self.weight(gram, category, chat_id)
+                if category == "rude" and source != "manual" and (
+                    all(word in WEAK_WORDS for word in gram)
+                    or any(j in excluded for j in range(i, i+n))
+                ):
+                    continue
+                # Targeted training applies only inside a direct address.
+                # Explicit rules and negative examples still take precedence.
+                direct = (category == "rude" and n == 1 and gram[0] in SUPPORT
+                          and directed(tokens, i) and (gram, category) not in self.manual)
+                if direct and not w:
+                    global_cell = self.counts.get(GLOBAL, {}).get(gram, {})
+                    local = self.counts.get(str(chat_id), {}).get(gram, {}) if chat_id is not None else {}
+                    hits = SUPPORT[gram[0]]
+                    total = self._support(global_cell, category) + self._support(local, category)
+                    smooth = self.global_smoothing if self.global_smoothing is not None else self.smoothing
+                    positives = hits + global_cell.get(category, 0) + local.get(category, 0)
+                    estimate = positives / (hits + total + smooth)
+                    if estimate >= self.it(category) and hits + total >= self.min_count:
+                        w, source = estimate, "обращение"
+                # A global adjective alone is weak evidence. Keep explicit
+                # local/manual decisions and more specific contextual matches.
+                if (category == "rude" and source == "global" and gram == ("умный",)):
+                    continue
                 if w <= 0:
                     continue
                 for j in range(i, i + n):
                     masked[j] = True
                 c = n * w * (self.meta_weight if all(t.startswith(META_PREFIX) for t in gram) else 1.0)
                 raw += c
+                if direct or (category == "rude" and n == 2 and gram[0] in ("ты", "вы")
+                              and gram[1] in SUPPORT):
+                    addressed = max(addressed, c)
                 matches.append(Match(" ".join(gram), category, c, w, source))
         if self.char_n:
             for i, tok in enumerate(tokens):
-                if masked[i] or self._seen(tok, chat_id) >= self.char_max_known:
+                # A manual unigram decision also disables character fallback.
+                if ((tok,), category) in self.manual:
+                    continue
+                if i in excluded or masked[i] or self._seen(tok, chat_id) >= self.char_max_known:
+                    continue
+                if category == "rude" and (tok == "умный" or tok in WEAK_WORDS):
                     continue
                 best = (0.0, "", "global")
                 for cg in self.char_grams(tok):
@@ -262,7 +336,9 @@ class NgramModel:
                     c = self.char_weight * best[0]
                     raw += c
                     matches.append(Match(f"{tok} (~{best[1]})", category, c, best[0], best[2]))
-        ratio = raw / length
+        # Only a recognised direct insult can set a local floor. Unrelated
+        # words and character fragments never inherit the shorter denominator.
+        ratio = max(raw / length, addressed / 6)
         score = 0.5 * math.log10(1 + 100 * ratio) if self.log_scale else ratio
         return CategoryScore(category, min(1.0, score), matches)
 
@@ -278,16 +354,31 @@ class NgramModel:
         return n
 
     def predict(self, text: str, chat_id: int | str | None = None, context: Iterable[str] = ()) -> Prediction:
-        tokens = self.tokens(text, context)
-        scores = {c: self._score_category(tokens, c, chat_id) for c in self.categories}
+        words = self.tokens(text)
+        tokens = words + [f"<{c}>" for c in context]
+        scores = {c: self._score_category(tokens if c == "spam" else words, c, chat_id)
+                  for c in self.categories}
         return Prediction(scores, tokens)
 
     # ------------------------------------------------------------------ inspection / amendment
     def set_weight(self, ngram: str, category: str, weight: float) -> None:
+        if not 0 <= weight <= 1:
+            raise ValueError("Weight must be in [0, 1]")
         self.manual[(self._key(ngram), category)] = weight
 
     def _key(self, ngram: str) -> Gram:
-        return (ngram,) if ngram.startswith("~") else tuple(tokenize(ngram, self.lemmatize))
+        ngram = ngram.strip()
+        if ngram.startswith("~") and len(ngram.split()) == 1:
+            return (ngram,)
+        parts = ngram.split()
+        if parts and all(t in {"<url>", "<num>", "<emoji>", "<mention>", "<phone>", "<caps>",
+                               "<obf>", "<translit>", "<first_msg>", "<new_member>"} for t in parts):
+            gram = tuple(parts)
+        else:
+            gram = tuple(self.tokens(ngram))
+        if not 1 <= len(gram) <= self.max_n:
+            raise ValueError("Invalid N-gram length")
+        return gram
 
     def block(self, ngram: str, category: str) -> None:
         self.manual[(self._key(ngram), category)] = None
@@ -299,17 +390,19 @@ class NgramModel:
         self, category: str, scope: str = GLOBAL, limit: int = 20, contains: str | None = None
     ) -> list[dict]:
         """Top N-grams of a category with weights and raw counts, for the bot admin."""
-        needle = " ".join(tokenize(contains, self.lemmatize)) if contains else None
+        needle = " ".join(self.tokens(contains)) if contains else None
         rows = []
         for gram, cell in self.counts.get(scope, {}).items():
             text = " ".join(gram)
             if needle and needle not in text:
                 continue
+            if (gram, category) in self.manual:
+                continue
             w = self._fcr(scope, gram, category) or 0.0
             if w > 0:
                 rows.append({"ngram": text, "weight": round(w, 4), "counts": dict(cell)})
         for (gram, cat), v in self.manual.items():
-            if cat == category:
+            if cat == category and (not needle or needle in " ".join(gram)):
                 rows.append({"ngram": " ".join(gram), "weight": v, "counts": "manual"})
         rows.sort(key=lambda r: (r["weight"] is not None, r["weight"] or 0), reverse=True)
         return rows[:limit]
@@ -337,6 +430,7 @@ class NgramModel:
     def to_dict(self) -> dict:
         return {
             "params": self.params(),
+            "feedback_cursor": getattr(self, "feedback_cursor", {}),
             "counts": {
                 scope: {" ".join(g): cell for g, cell in table.items()} for scope, table in self.counts.items()
             },
@@ -347,6 +441,7 @@ class NgramModel:
     @classmethod
     def from_dict(cls, data: dict) -> "NgramModel":
         m = cls(**data["params"])
+        m.feedback_cursor = data.get("feedback_cursor", {})
         for scope, table in data["counts"].items():
             m.counts[scope] = {tuple(k.split(" ")): dict(v) for k, v in table.items()}
         m.experience.update(data.get("experience", {}))
@@ -355,8 +450,19 @@ class NgramModel:
         return m
 
     def save(self, path: str | Path) -> None:
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        Path(path).write_text(json.dumps(self.to_dict(), ensure_ascii=False), encoding="utf-8")
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=target.parent, prefix=target.name + ".", delete=False
+        )
+        try:
+            with temporary:
+                json.dump(self.to_dict(), temporary, ensure_ascii=False)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            os.replace(temporary.name, target)
+        finally:
+            Path(temporary.name).unlink(missing_ok=True)
 
     @classmethod
     def load(cls, path: str | Path) -> "NgramModel":

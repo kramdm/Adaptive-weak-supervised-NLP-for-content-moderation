@@ -1,0 +1,8 @@
+*
+!Dockerfile
+!pyproject.toml
+!README.md
+!modbot/
+!modbot/**
+**/__pycache__/
+**/*.pyc
