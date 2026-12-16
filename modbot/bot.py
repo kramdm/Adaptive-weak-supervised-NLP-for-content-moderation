@@ -30,6 +30,7 @@ from .emoji_samples import make_samples
 from .policy import Action, Decision
 from .service import ACTION_NAMES, Assessment, ModerationService, cat_name
 from .storage import Storage
+from .why import RecentScores
 
 log = logging.getLogger("modbot")
 
@@ -47,6 +48,7 @@ class ModBot:
     def __init__(self, settings: Settings, service: ModerationService) -> None:
         self.settings = settings
         self.svc = service
+        self.recent_scores = RecentScores()
         self.samples = make_samples(service.storage, settings.database_path)
         self.ocr = (EmojiOCR(service.storage, settings.ocr_model_path, settings.ocr_threshold)
                     if settings.emoji_ocr else None)
@@ -192,17 +194,15 @@ class ModBot:
                 self.svc.storage.mark_started(event.from_user.id)
             return await handler(event, data)
 
-        @r.message(Command("status"), F.chat.type == ChatType.PRIVATE)
-        async def private_status(message: Message) -> None:
-            await message.answer("Личная связь подключена. Уведомления доступны только действующим "
-                                 "администраторам. Для проверки группы отправьте в ней /status.")
+        from .private_settings import register
+        register(self)
 
         @r.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
         async def start(message: Message) -> None:
             await message.answer(
                 "Готово: сюда будут приходить алерты из групп, где вы админ и где есть этот бот.\n\n"
                 "В группе ответьте на сообщение командой /spam, /rude, /del, /ban, /flag или /why. "
-                "Пороги: /settings в группе."
+                "Управление группами и импорт JSON — /status или /settings здесь, в личке."
                 + ("\n\nВы админ бота: /test текст, /patterns spam [фраза], /block rude фраза, /unblock rude фраза, /weight spam фраза 0.9, /save." if self.is_bot_admin(message) else "")
             )
 
@@ -271,16 +271,29 @@ class ModBot:
             text = target.text or target.caption or ""
             self.svc.storage.upsert_chat(chat.id, chat.title, chat.username)
             author_id = target.from_user.id if target.from_user else None
-            ref = self.svc.storage.save_message(chat.id, target.message_id, author_id, self.user_name(target), text)
-            admin_id = message.from_user.id if message.from_user else None
+            key = (chat.id, target.message_id)
+            recent = self.recent_scores.get(key, text)
+            prior = self.svc.storage.find_message(*key)
+            context = None
+            if recent:
+                context = recent[0]
+            elif prior and prior["text"] == text:
+                context = tuple(filter(None, prior["context"].split(",")))
             cmd = command.command
-
             if cmd == "why":
-                pred = self.svc.model.predict(text, chat.id)
-                await self.tell_admin(message, "<b>Почему такой скор</b>\n" + self.svc.explanation(pred, k=5))
+                if recent:
+                    report = "<b>Исходная оценка</b>\n" + recent[1]
+                else:
+                    pred = self.svc.model.predict(text, chat.id, context or ())
+                    note = "с сохранённым контекстом" if context else "без данных об участнике"
+                    report = f"<b>Пересчёт текущей моделью ({note})</b>\n" + self.svc.explanation(pred, k=5)
+                await self.tell_admin(message, report + "\nВклад признаков указан до нормализации.")
                 return
+            ref = self.svc.storage.save_message(chat.id, target.message_id, author_id,
+                                                self.user_name(target), text, context or ())
+            admin_id = message.from_user.id if message.from_user else None
             if cmd == "flag":
-                pred = self.svc.model.predict(text, chat.id)
+                pred = self.svc.model.predict(text, chat.id, context or ())
                 top = pred.top
                 a = Assessment(pred, Decision(Action.ALERT, top.category if top else None, top.score if top else 0.0), ref)
                 a.alert_id = self.svc.storage.create_alert(ref, a.decision.category, a.decision.score, "flag")
@@ -317,6 +330,7 @@ class ModBot:
             if edited:
                 storage = self.svc.storage
                 previous = storage.find_message(message.chat.id, message.message_id)
+                context = self.recent_scores.context((message.chat.id, message.message_id))
                 if previous:
                     storage.supersede(message.chat.id, message.message_id)
                     context = tuple(filter(None, previous["context"].split(",")))
@@ -350,6 +364,9 @@ class ModBot:
                     self.samples.remember(a.alert_id, message)
                 except Exception as exc:
                     log.warning("Sample queue unavailable (%s)", type(exc).__name__)
+            self.recent_scores.remember(
+                (chat.id, message.message_id), text, context,
+                self.svc.explanation(a.prediction, k=5))
             d = a.decision
             log.info("moderation category=%s score=%.3f action=%s alert=%s",
                      d.category, d.score, d.action.value, a.alert_id)

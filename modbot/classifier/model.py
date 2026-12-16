@@ -23,7 +23,7 @@ Additions for moderation:
   no word N-gram can still match by its best character N-gram (catches
   misspellings and obfuscation), shown as ``слово (~фрагмент)``;
 * context tokens supplied by the bot (``first_msg``, ``new_member``) become
-  meta tokens ``<first_msg>`` etc. and are learned like any other feature.
+  spam features only. Directed abuse also uses a six-token local score.
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Iterable
 
 from .normalize import META_PREFIX, tokenize
+from .address import SUPPORT, WEAK_WORDS, directed, protected
 import re
 
 
@@ -194,7 +195,7 @@ class NgramModel:
         if weight <= 0:
             return
         self.add_category(label)
-        grams = self.ngrams(self.tokens(text, context))
+        grams = self.ngrams(self.tokens(text, () if label in ("rude", "not_rude") else context))
         if not grams:
             return
         scopes: list[tuple[str, float]] = []
@@ -244,6 +245,12 @@ class NgramModel:
             return (wg or 0.0, "global")
         # A chat's own counters hold explicit admin decisions, so they use the base IT, not the stricter
         # per-category one that filters noise out of the joint model.
+        # One chat label is weak supervision for every fragment of a sentence.
+        # Preserve existing global evidence, and keep negative feedback active.
+        if category == "rude" and wl > 0 and not wg:
+            local = self.counts[str(chat_id)][gram]
+            if local.get(category, 0) < 2:
+                return 0.0, "chat"
         if wg is None:  # the joint model has no (or too little) data on it: the chat's own decisions rule
             return (wl if wl >= self.inclusion_threshold else 0.0), "chat"
         # Do not turn a locally confirmed feature off just because its global
@@ -267,7 +274,9 @@ class NgramModel:
         if length == 0:
             return CategoryScore(category, 0.0)
         masked = [False] * length
+        excluded = protected(tokens) if category == "rude" else set()
         raw = 0.0
+        addressed = 0.0
         matches: list[Match] = []
         for n in range(min(self.max_n, length), 0, -1):
             for i in range(length - n + 1):
@@ -275,6 +284,25 @@ class NgramModel:
                     continue
                 gram = tuple(tokens[i : i + n])
                 w, source = self.weight(gram, category, chat_id)
+                if category == "rude" and source != "manual" and (
+                    all(word in WEAK_WORDS for word in gram)
+                    or any(j in excluded for j in range(i, i+n))
+                ):
+                    continue
+                # Targeted training applies only inside a direct address.
+                # Explicit rules and negative examples still take precedence.
+                direct = (category == "rude" and n == 1 and gram[0] in SUPPORT
+                          and directed(tokens, i) and (gram, category) not in self.manual)
+                if direct and not w:
+                    global_cell = self.counts.get(GLOBAL, {}).get(gram, {})
+                    local = self.counts.get(str(chat_id), {}).get(gram, {}) if chat_id is not None else {}
+                    hits = SUPPORT[gram[0]]
+                    total = self._support(global_cell, category) + self._support(local, category)
+                    smooth = self.global_smoothing if self.global_smoothing is not None else self.smoothing
+                    positives = hits + global_cell.get(category, 0) + local.get(category, 0)
+                    estimate = positives / (hits + total + smooth)
+                    if estimate >= self.it(category) and hits + total >= self.min_count:
+                        w, source = estimate, "обращение"
                 # A global adjective alone is weak evidence. Keep explicit
                 # local/manual decisions and more specific contextual matches.
                 if (category == "rude" and source == "global" and gram == ("умный",)):
@@ -285,13 +313,18 @@ class NgramModel:
                     masked[j] = True
                 c = n * w * (self.meta_weight if all(t.startswith(META_PREFIX) for t in gram) else 1.0)
                 raw += c
+                if direct or (category == "rude" and n == 2 and gram[0] in ("ты", "вы")
+                              and gram[1] in SUPPORT):
+                    addressed = max(addressed, c)
                 matches.append(Match(" ".join(gram), category, c, w, source))
         if self.char_n:
             for i, tok in enumerate(tokens):
                 # A manual unigram decision also disables character fallback.
                 if ((tok,), category) in self.manual:
                     continue
-                if masked[i] or (category == "rude" and tok == "умный") or self._seen(tok, chat_id) >= self.char_max_known:
+                if i in excluded or masked[i] or self._seen(tok, chat_id) >= self.char_max_known:
+                    continue
+                if category == "rude" and (tok == "умный" or tok in WEAK_WORDS):
                     continue
                 best = (0.0, "", "global")
                 for cg in self.char_grams(tok):
@@ -303,7 +336,9 @@ class NgramModel:
                     c = self.char_weight * best[0]
                     raw += c
                     matches.append(Match(f"{tok} (~{best[1]})", category, c, best[0], best[2]))
-        ratio = raw / length
+        # Only a recognised direct insult can set a local floor. Unrelated
+        # words and character fragments never inherit the shorter denominator.
+        ratio = max(raw / length, addressed / 6)
         score = 0.5 * math.log10(1 + 100 * ratio) if self.log_scale else ratio
         return CategoryScore(category, min(1.0, score), matches)
 
@@ -319,8 +354,10 @@ class NgramModel:
         return n
 
     def predict(self, text: str, chat_id: int | str | None = None, context: Iterable[str] = ()) -> Prediction:
-        tokens = self.tokens(text, context)
-        scores = {c: self._score_category(tokens, c, chat_id) for c in self.categories}
+        words = self.tokens(text)
+        tokens = words + [f"<{c}>" for c in context]
+        scores = {c: self._score_category(tokens if c == "spam" else words, c, chat_id)
+                  for c in self.categories}
         return Prediction(scores, tokens)
 
     # ------------------------------------------------------------------ inspection / amendment

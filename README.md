@@ -1,108 +1,135 @@
 # Overseer Bot
 
-Telegram-бот оценивает спам и грубость в группах, объясняет решение совпавшими N-граммами и учитывает обратную связь администраторов. Для кастомных эмодзи он восстанавливает буквы с помощью CNN и отдельно оценивает получившийся текст. Если нарушение выявлено только по OCR, решение остаётся за администратором.
+[Русский](#ru) · [English](#en)
 
-**Для демонстрации** открой [DEMO.md](DEMO.md). Для проверки без Telegram в репозитории есть стартовый словарь без локальных весов чатов и веса OCR. Повторное обучение не требуется.
+<a id="ru"></a>
+## Русский
 
-## Что есть сейчас
+Бот проверяет сообщения в Telegram-группах на спам и грубость и учится на решениях администраторов. **По умолчанию он только уведомляет.** Если бот уже работает, переходи к [подключению группы](#ru-group).
 
-| Модуль | Что делает |
-| --- | --- |
-| `modbot/classifier/normalize.py` | Нормализует текст: регистр, ё→е, латинские двойники кириллицы, повторы букв, разделители («д.е.б.и.л», «х*й»), лемматизация pymorphy3. Заменяет ссылки, @упоминания, телефоны, эмодзи и числа на `<url>`, `<mention>`, `<phone>`, `<emoji>`, `<num>`, капс помечает `<caps>` |
-| `modbot/classifier/model.py` | Интерпретируемый N-граммный классификатор (Kolonin & Arinicheva, arXiv:2511.05969). Использует FCR-веса, сопоставление от длинных N-грамм к коротким с маскированием и лог-нормировку скора. Обучается инкрементально и принимает веса меток. Поддерживает общую модель, поправки чатов, ручные правила, сохранение в JSON и экспорт словарей |
-| `modbot/policy.py` | Применяет пороги алерта и авто-действия к чату и категории, выбирает действие и задаёт веса сигналов от админов |
-| `modbot/eval.py` | Prequential-оценка (сначала прогноз, потом обучение) и holdout, плюс baseline на SGD с hashing-признаками |
-| `modbot/db/schema.sql` | Проектная схема PostgreSQL, не используется при запуске. Таблицы для чаты, настройки, админы, сообщения, прогнозы, обратная связь, счётчики N-грамм, ручные правила, версии модели, аудит |
-| `modbot/storage.py` | SQLite-хранилище для разработки и пилота: чаты, пороги, сообщения, алерты, решения админов, аудит |
-| `modbot/service.py` | Логика модерации без Telegram: скор, алерт, обучение на решениях, тексты алертов и настроек |
-| `modbot/bot.py` | Бот на aiogram 3: алерты админам, кнопки, reply-команды, `/settings`, команды админа бота |
-| `scripts/export_datasets.py` | Выгрузка открытых датасетов в CSV формата `text,label` |
-| `docker-compose.yml` | Один контейнер бота, локальные каталоги data и models. Рабочая база SQLite |
-| `modbot/emoji_ocr.py`, `modbot/ocr_reader.py` | Загрузка эмодзи, кеш SQLite, распознавание на CPU |
-| `modbot/emoji_samples.py` | Опциональный сбор примеров после подтверждения спама |
+### Запуск
 
-## Быстрый старт
+1. Получи токен у [@BotFather](https://t.me/BotFather) командой `/newbot`. Запусти Docker Desktop и открой терминал в корне проекта.
+2. Если файла `.env` ещё нет, скопируй `.env.example` в `.env`. В PowerShell выполни `Copy-Item .env.example .env`, в Linux или macOS — `cp .env.example .env`.
+3. В `.env` задай `BOT_TOKEN`. Для доступа к `/test` и правке словаря укажи свой числовой Telegram ID в `BOT_ADMIN_IDS`. Несколько ID разделяй запятыми. Храни `.env` в секрете.
+4. Проверь наличие стартовой модели `models/model.json`. Если её нет, см. [подготовку модели](CLASSIFIER.md#start-model). Без обученных весов бот может пропускать нарушения.
 
-Команды для PowerShell из корня проекта. Проверенная версия Python — 3.12. На Linux активируй окружение через `source .venv/bin/activate`.
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install "torch>=2.6" --index-url https://download.pytorch.org/whl/cpu
-python -m pip install -e ".[bot,ocr,dev]"
-python -m pytest -q
-python scripts/e2e_check.py
-python scripts/check_ocr.py
+```sh
+docker compose up -d --build bot
+docker compose logs --tail 50 bot
 ```
 
-Первичная установка требует сети. Для этих проверок токен не нужен. Вариант без распознавания устанавливается командой `python -m pip install -e ".[bot,dev]"`. Задай EMOJI_OCR=0 и пропусти check_ocr.py.
+Остановка — `docker compose down`. Для одного токена запускай только один процесс. Если бот работает в Docker, останови его копию в VS Code.
 
-## Как сохраняется обучение
+<details>
+<summary>Запуск без Docker · Python 3.11+</summary>
 
-В репозитории хранится исходный словарь `models/model_start.json`. При первом запуске бот использует его, если ещё нет рабочего файла `models/model.json`. Существующий рабочий файл имеет приоритет. Обучающие события сохраняются в SQLite и воспроизводятся после последнего снимка. Для переноса состояния нужна согласованная пара из базы и рабочего снимка. Не добавляй их в Git. Автономный сценарий e2e_check.py всегда читает исходный словарь для повторяемости.
+Выполни шаги 1–4 без Docker Desktop. Создай окружение командой `python -m venv .venv`. Активируй его через `.\.venv\Scripts\Activate.ps1` в PowerShell или `source .venv/bin/activate` в Linux и macOS.
 
-## Запуск в Telegram
-
-1. В новой папке скопируй .env.example в .env. Заполни BOT_TOKEN и BOT_ADMIN_IDS. Не публикуй .env.
-2. Запусти `python -m modbot` или из корня проекта `docker compose up -d --build bot`. В Docker проверь `docker compose logs --tail 50 bot`. Используй один процесс на токен.
-3. Добавь бота в тестовую группу и выдай права для нужных действий. Администратору нужно отправить /start боту в личку. Команда /status в группе покажет состояние доставки. По умолчанию сообщения администраторов пропускаются.
-4. Для остановки используй Ctrl+C либо `docker compose down`. Состояние хранится в data/modbot.sqlite3 и models/model.json. Резервируй их вместе после остановки.
-
-## Результаты
-
-В [аудите](CLASSIFIER_AUDIT.md) описано отложенное тестирование отдельно обученной модели. При стандартных порогах F1 составила 0,9597 для спама и 0,7327 для грубости. Это результаты предыдущего эксперимента. Для повторения нужны три внешних корпуса. В data/sample.csv лежат 30 учебных примеров для проверки формата. Балл модели не является вероятностью нарушения.
-
-[История экспериментов](EXPERIMENTS.md) · [OCR](OCR.md) · [Сбор и разметка](OCR_SAMPLES.md)
-
-## Использование классификатора
-
-```python
-from modbot.classifier import NgramModel
-
-m = NgramModel(categories=("spam", "rude"))
-m.learn("Заработок без вложений, пиши в лс", "spam", chat_id=1)   # решение админа
-m.learn("Спасибо за доклад", "ok", chat_id=1)
-
-p = m.predict("заработок без вложений", chat_id=1)
-p.scores["spam"].score          # 0..1
-p.scores["spam"].top_reasons()  # совпавшие N-граммы с вкладом и источником веса
-
-m.block("без вложений", "spam")      # ручная правка админом бота
-m.patterns("spam", contains="лс")    # просмотр весов
-m.save("models/model.json")
+```sh
+python -m pip install -e ".[bot,ocr]"
+python -m modbot
 ```
 
-## Параметры модели
+Для запуска без распознавания эмодзи задай `EMOJI_OCR=0` и установи `python -m pip install -e ".[bot]"`. Остановка — `Ctrl+C`.
 
-| Параметр | По умолчанию | Смысл |
-| --- | --- | --- |
-| `max_n` | 2 | максимальная длина N-граммы (NM в статье) |
-| `inclusion_threshold` | 0.5 | минимальный вес N-граммы (IT). В статье 0, но здесь есть класс `ok`, и 0.5 отсекает общие слова |
-| `smoothing` | 1.0 | добавка к знаменателю FCR, чтобы одна метка не давала вес 1.0 |
-| `log_scale` | True | ½·log10(1 + 100·C/l), как в статье |
-| `chat_prior` | 50 | локальная поддержка конкретной N-граммы, при которой доли при смешивании равны |
-| `min_count` | 0 (в стартовой модели 3) | общая модель игнорирует N-граммы, виденные реже |
-| `global_smoothing` | как `smoothing` (в стартовой 3) | сглаживание весов общей модели; в чатах остаётся `smoothing` |
-| `category_inclusion` | {} (в стартовой `{"spam": 0.8}`) | свой IT для категории в общей модели |
-| метка `not_<категория>` | — | частичная метка: «это не спам», про остальные категории ничего не говорит |
-| `char_max_known` | 20 | символьные N-граммы подменяют только слова, виденные реже этого |
+</details>
 
-## Признаки спама
+<a id="ru-group"></a>
+### Подключение группы
 
-Ссылки, упоминания, телефоны, эмодзи и капс превращаются в токены и учатся как обычные слова. Бот добавляет ещё два токена контекста: `<first_msg>` для первого сообщения участника в чате и `<new_member>` для тех, кто вступил меньше суток назад. Пока размеченного спама нет, их веса равны нулю. Они начнут работать после первых решений админов (`/spam`, кнопки в алертах).
+1. Добавь бота в группу, назначь администратором и выдай права удалять сообщения и блокировать участников.
+2. Каждому администратору, который хочет получать уведомления, нужно отправить боту **`/start` в личке**.
+3. Отправь туда же **`/status`** и выбери группу. Если группа одна, она откроется сразу. Если список пуст, проверь свои права и отправь обычное сообщение в группу.
+4. Для проверки ответь в группе на сообщение участника командой `/why`. Бот пришлёт объяснение, а сообщение останется на месте. По умолчанию бот пропускает сообщения администраторов при автоматической проверке.
 
-## Команды
+### Основные команды
 
-| Где | Команда | Что делает |
-| --- | --- | --- |
-| группа, ответом на сообщение | `/spam`, `/rude` | удалить и записать метку категории |
-| группа, ответом | `/del`, `/ban [категория]` | удалить (и забанить); категория по скору, если не указана |
-| группа, ответом | `/flag` | отправить сообщение на решение другим админам |
-| группа, ответом | `/why` | объяснение скора (в личку) |
-| группа | `/settings` | показать пороги; `/settings spam alert 60`, `/settings spam auto 85`, `/settings spam auto off`, `/settings spam action ban` |
-| личка, админ бота | `/test текст`, `/patterns spam [фраза]`, `/block rude фраза`, `/unblock rude фраза`, `/weight spam фраза 0.9`, `/save` | скор с объяснением по всем категориям, просмотр весов, ручная правка словаря (пишется в журнал аудита), сохранить модель |
+| Где | Команда | Что произойдёт |
+|---|---|---|
+| Личка | `/start` | Подключить уведомления |
+| Личка | `/status` или `/settings` | Выбрать группу, проверить права, скачать или загрузить JSON |
+| Группа | `/status` или `/settings` | Проверить текущую группу |
+| Ответ в группе | `/why` | Объяснить оценку |
+| Ответ в группе | `/flag` | Передать сообщение другим администраторам |
+| Ответ в группе | `/spam` или `/rude` | Удалить сообщение и обучить бота на выбранной категории |
+| Ответ в группе | `/del` или `/ban` | Удалить сообщение. `/ban` также блокирует автора |
+| Личка, админ бота | `/test текст` | Проверить текст без действий в группе |
 
-По умолчанию авто-действия выключены: бот только присылает алерты при балле от 70% для спама и от 50% для грубости. Отдельные правила эмодзи могут вызвать ручную проверку ниже порога. Кнопки в алерте: «Удалить», «Удалить и забанить», «Не нарушение»; для авто-действия — «Верно» и «Отменить». Каждое решение сразу дообучает модель с весом из `modbot/policy.py`.
+### Настройка модерации
 
-Ограничения Telegram: бот не узнаёт, если админ удалил сообщение вручную, поэтому для обучения удаляйте через бота. Удалить сообщение старше 48 часов бот не может.
+Пороги уведомлений по умолчанию — **70% для спама** и **50% для грубости**. При ошибке нажми «Не нарушение» в уведомлении. Для обучения используй кнопки бота или команды ответа.
 
+- **Одним файлом.** В личке открой `/status` → группу → «Скачать JSON». Измени файл, нажми «Загрузить JSON», отправь его документом и проверь изменения перед подтверждением. `"auto": null` отключает автоматику.
+- **Командами в группе.** Чтобы автоматически удалять спам от 90% без бана, сначала отправь `/settings spam action delete`, затем `/settings spam auto 90`. Для отключения отправь `/settings spam auto off`. Порог уведомлений меняется командой `/settings spam alert 70`. Для грубости замени `spam` на `rude`.
+
+**Важно.** Для спама исходное действие — удаление с баном. Проверь действие перед включением автоматики. Отмена может снять бан, но удалённое сообщение восстановить нельзя.
+
+---
+
+<a id="en"></a>
+## English
+
+Overseer checks Telegram groups for spam and abusive language and learns from moderator decisions. **It only sends alerts by default.** If the bot is already running, skip to [Connect a group](#en-group).
+
+### Start the bot
+
+1. Send `/newbot` to [@BotFather](https://t.me/BotFather) to get a token. Start Docker Desktop and open a terminal in the project root.
+2. If `.env` does not exist, copy `.env.example` to `.env`. Use `Copy-Item .env.example .env` in PowerShell or `cp .env.example .env` on Linux or macOS.
+3. Set `BOT_TOKEN` in `.env`. To use `/test` and edit the dictionary, add your numeric Telegram ID to `BOT_ADMIN_IDS`. Separate multiple IDs with commas. Keep `.env` private.
+4. Check that `models/model.json` is present. If missing, see [Prepare the model](CLASSIFIER.md#start-model). Without trained weights, the bot may miss violations.
+
+```sh
+docker compose up -d --build bot
+docker compose logs --tail 50 bot
+```
+
+Stop with `docker compose down`. Run only one process per token. If Docker is running the bot, stop any copy running in VS Code.
+
+<details>
+<summary>Run without Docker · Python 3.11+</summary>
+
+Complete steps 1–4 without Docker Desktop. Create a virtual environment with `python -m venv .venv`. Activate it with `.\.venv\Scripts\Activate.ps1` in PowerShell or `source .venv/bin/activate` on Linux and macOS.
+
+```sh
+python -m pip install -e ".[bot,ocr]"
+python -m modbot
+```
+
+To skip emoji recognition, set `EMOJI_OCR=0` and install `python -m pip install -e ".[bot]"` instead. Stop with `Ctrl+C`.
+
+</details>
+
+<a id="en-group"></a>
+### Connect a group
+
+1. Add the bot to the group, promote it to administrator and grant permission to delete messages and ban users.
+2. Each group admin who wants alerts should send **`/start` in a private chat** with the bot.
+3. Send **`/status`** in the same chat. Select a group if you manage several. If none appear, check your admin rights and send a regular message in the group.
+4. Reply to a member’s message with `/why` in the group. The bot explains the score and leaves the message in place. Automatic checks skip admin messages by default.
+
+### Main commands
+
+| Where | Command | Result |
+|---|---|---|
+| Private chat | `/start` | Enable alerts |
+| Private chat | `/status` or `/settings` | Select a group, check permissions, import or export JSON |
+| Group | `/status` or `/settings` | Check the current group |
+| Group reply | `/why` | Explain the score |
+| Group reply | `/flag` | Ask other admins to review the message |
+| Group reply | `/spam` or `/rude` | Delete the message and train the bot on the selected category |
+| Group reply | `/del` or `/ban` | Delete the message. `/ban` also bans the author |
+| Private chat, bot admin | `/test text` | Check text without acting in the group |
+
+### Configure moderation
+
+Default alert thresholds are **70% for spam** and **50% for abuse**. For a false positive, select **Не нарушение** (Not a violation). Use the bot’s buttons or reply commands to provide feedback.
+
+- **One file.** Open `/status` in private, select a group and tap **Скачать JSON** (Download JSON). Edit the file, tap **Загрузить JSON** (Upload JSON), send it as a document and review the changes before confirming. `"auto": null` disables automatic action.
+- **Group commands.** To delete spam at 90% or higher without banning the author, send `/settings spam action delete` first, then `/settings spam auto 90`. Disable it with `/settings spam auto off`. Set the alert threshold with `/settings spam alert 70`. For abuse, replace `spam` with `rude`.
+
+**Important.** The default spam action deletes the message and bans its author. Check the action before enabling automation. Undo can lift a ban but cannot restore a deleted message.
+
+---
+
+[Устройство бота / Architecture](ARCHITECTURE.md) · [Модель / Classifier](CLASSIFIER.md) · [Демо / Demo](DEMO.md)

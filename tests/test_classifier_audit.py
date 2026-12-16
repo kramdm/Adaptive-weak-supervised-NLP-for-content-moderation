@@ -68,7 +68,9 @@ def test_membership_alone_cannot_trigger_moderation(ctx):
     model = production()
     model.learn("оскорбление", "rude", chat_id=10, context=ctx)
     prediction = model.predict("привет", 10, ctx)
-    assert prediction.scores["rude"].score > .5
+    assert prediction.scores["rude"].score == 0
+    assert model.weight(("оскорбление",), "rude", 10)[0] == 0
+    model.learn("оскорбление", "rude", chat_id=10, context=ctx)
     assert decide(prediction, {}).action == Action.NONE
     settings = {"rude": CategorySettings(auto_threshold=.5, auto_action=Action.DELETE_BAN)}
     assert decide(prediction, settings).action == Action.NONE
