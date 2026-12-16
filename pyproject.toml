@@ -10,7 +10,8 @@ requires-python = ">=3.11"
 dependencies = ["pymorphy3>=2.0"]
 
 [project.optional-dependencies]
-bot = ["aiogram>=3.13", "regex>=2023.10.3"]
+bot = ["Pillow>=10", "aiogram>=3.13", "regex>=2023.10.3"]
+ocr = ["torch>=2.6", "Pillow>=10", "numpy>=1.24"]
 baseline = ["scikit-learn>=1.4"]
 datasets = ["datasets"]
 dev = ["pytest>=8"]
@@ -21,3 +22,5 @@ include = ["modbot*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
+[tool.setuptools.package-data]
+modbot = ["emoji_letters.pt"]

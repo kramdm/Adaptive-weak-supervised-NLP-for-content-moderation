@@ -25,6 +25,8 @@ from aiogram.types import (
 from .classifier import NgramModel
 from .config import Settings
 from .emoji_review import review_reason
+from .emoji_ocr import EmojiOCR
+from .emoji_samples import make_samples
 from .policy import Action, Decision
 from .service import ACTION_NAMES, Assessment, ModerationService, cat_name
 from .storage import Storage
@@ -45,6 +47,9 @@ class ModBot:
     def __init__(self, settings: Settings, service: ModerationService) -> None:
         self.settings = settings
         self.svc = service
+        self.samples = make_samples(service.storage, settings.database_path)
+        self.ocr = (EmojiOCR(service.storage, settings.ocr_model_path, settings.ocr_threshold)
+                    if settings.emoji_ocr else None)
         self.bot = Bot(settings.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
         self.dp = Dispatcher()
         self.router = Router()
@@ -335,10 +340,16 @@ class ModBot:
             author_id = message.from_user.id if message.from_user else None
             if author_id and not edited:
                 context = self.svc.storage.member_context(chat.id, author_id)
+            ocr_text = await self.ocr.decode(self.bot, message) if self.ocr and opaque else None
             a = self.svc.assess(
                 chat.id, message.message_id, author_id, self.user_name(message), text, context,
-                review_emoji=reason, opaque_emoji=opaque,
+                review_emoji=reason, opaque_emoji=opaque, ocr_text=ocr_text,
             )
+            if self.samples and a.alert_id and a.decision.category == "spam" and opaque:
+                try:
+                    self.samples.remember(a.alert_id, message)
+                except Exception as exc:
+                    log.warning("Sample queue unavailable (%s)", type(exc).__name__)
             d = a.decision
             log.info("moderation category=%s score=%.3f action=%s alert=%s",
                      d.category, d.score, d.action.value, a.alert_id)
@@ -414,6 +425,8 @@ class ModBot:
                 await cq.answer(("; ".join(problems) + ". Повтори действие.")[:190], show_alert=True)
                 return
             self.svc.feedback(msg["id"], chat_id, cq.from_user.id, signal, category, resolution=(alert_id, verb))
+            if self.samples:
+                self.samples.wake(self.bot)
             await cq.answer("Готово")
             await self.close_alert(alert["id"], note)
 
@@ -486,6 +499,8 @@ class ModBot:
         return bool(message.from_user and message.from_user.id in self.settings.bot_admin_ids)
 
     async def run(self) -> None:
+        if self.samples:
+            self.samples.wake(self.bot)
         try:
             await self.dp.start_polling(self.bot, allowed_updates=self.dp.resolve_used_update_types())
         finally:

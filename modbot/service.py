@@ -39,6 +39,7 @@ class Assessment:
     decision: Decision
     message_ref: int | None = None
     alert_id: int | None = None
+    ocr_text: str | None = None
     emoji_review: bool = False
     emoji_reason: str | None = None
     action_error: str | None = None
@@ -80,6 +81,7 @@ class ModerationService:
         self, chat_id: int, message_id: int, user_id: int | None, user_name: str | None, text: str,
         context: tuple[str, ...] = (),
         *, review_emoji: bool | str | None = False, opaque_emoji: bool = True,
+        ocr_text: str | None = None,
     ) -> Assessment:
         pred = self.model.predict(text, chat_id, context)
         settings = self.storage.settings(chat_id, self.categories)
@@ -96,12 +98,27 @@ class ModerationService:
                 decision = Decision(Action.ALERT, "spam", pred.scores["spam"].score)
             else:
                 decision.action = Action.ALERT
-        a = Assessment(pred, decision, emoji_review=review_emoji, emoji_reason=reason)
+        used_ocr = False
+        if ocr_text and ocr_text != text:
+            candidate = self.model.predict(ocr_text, chat_id, context)
+            choice = decide(candidate, settings)
+            if choice.action != Action.NONE and (
+                decision.action == Action.NONE or
+                (decision.action == Action.ALERT and choice.score > decision.score)
+            ):
+                # A recognized phrase may request review, never deletion or a ban.
+                choice.action = Action.ALERT
+                pred, decision = candidate, choice
+                used_ocr = True
+                review_emoji = True
+                reason = "Классификатор нашёл признаки нарушения в тексте OCR."
+        a = Assessment(pred, decision, emoji_review=review_emoji, emoji_reason=reason, ocr_text=ocr_text)
         if decision.action != Action.NONE:
             a.message_ref = self.storage.save_message(chat_id, message_id, user_id, user_name, text, context)
             self.storage.save_prediction(a.message_ref, pred.to_dict(), decision.action.value)
             a.alert_id = self.storage.create_alert(
                 a.message_ref, decision.category, decision.score, decision.action.value,
+                recognized=ocr_text if used_ocr else None,
             )
         return a
 
@@ -115,10 +132,11 @@ class ModerationService:
         chat = self.storage.chat(chat_id)
         example = None
         if weight > 0 and msg and msg["text"]:
+            recognized = self.storage.recognized(resolution[0]) if resolution else None
             example = dict(
-                text=msg["text"], label=label, weight=weight, chat_id=chat_id,
+                text=recognized or msg["text"], label=label, weight=weight, chat_id=chat_id,
                 trust=chat["trust"] if chat else 1.0,
-                share=bool(chat["share_to_global"]) if chat else True,
+                share=not recognized and (bool(chat["share_to_global"]) if chat else True),
                 context=tuple(filter(None, msg["context"].split(","))),
             )
         self.storage.add_feedback(message_ref, chat_id, admin_id, signal, label, weight,
@@ -188,6 +206,8 @@ class ModerationService:
         ]
         if a.action_error:
             lines.append(html.escape(a.action_error[:250]))
+        if a.ocr_text:
+            lines.append("OCR (проверь вручную): <code>" + html.escape(a.ocr_text[:400]) + "</code>")
         if a.emoji_review:
             lines.append("Ручная проверка: " + html.escape(a.emoji_reason or "подозрительное сочетание эмодзи и контакта."))
         decoded, kind = decode(text)

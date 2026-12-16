@@ -18,6 +18,12 @@ from .policy import Action, CategorySettings
 DEFAULT_ALERT = {"spam": 0.7, "rude": 0.5}
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS alert_ocr (
+    alert_id INTEGER PRIMARY KEY, recognized TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS emoji_ocr_cache (
+    emoji_id TEXT PRIMARY KEY, version TEXT NOT NULL, glyph TEXT NOT NULL, expires INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS chats (
     chat_id INTEGER PRIMARY KEY, title TEXT, username TEXT, admin_chat_id INTEGER,
     share_to_global INTEGER NOT NULL DEFAULT 1, trust REAL NOT NULL DEFAULT 1.0,
@@ -169,13 +175,20 @@ class Storage:
              action, time.time()),
         )
 
-    def create_alert(self, ref: int, category: str | None, score: float, action: str) -> int:
+    def create_alert(self, ref: int, category: str | None, score: float, action: str,
+                     *, recognized: str | None = None) -> int:
         with self.db:
             cur = self.db.execute(
                 "INSERT INTO alerts(message_ref, category, score, bot_action, created_at) VALUES (?,?,?,?,?)",
                 (ref, category, score, action, time.time()),
             )
+            if recognized:
+                self.db.execute("INSERT INTO alert_ocr VALUES (?,?)", (cur.lastrowid, recognized))
             return cur.lastrowid
+
+    def recognized(self, alert_id: int) -> str | None:
+        row = self.db.execute("SELECT recognized FROM alert_ocr WHERE alert_id=?", (alert_id,)).fetchone()
+        return row[0] if row else None
 
     def alert(self, alert_id: int) -> sqlite3.Row | None:
         return self.db.execute("SELECT * FROM alerts WHERE id=?", (alert_id,)).fetchone()
