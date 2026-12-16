@@ -39,6 +39,9 @@ class Assessment:
     decision: Decision
     message_ref: int | None = None
     alert_id: int | None = None
+    emoji_review: bool = False
+    emoji_reason: str | None = None
+    action_error: str | None = None
 
 
 class ModerationService:
@@ -54,6 +57,19 @@ class ModerationService:
         self.save_path = save_path
         self.save_every = save_every
         self._unsaved = 0
+        self._source = storage.training_source()
+        if not hasattr(model, "feedback_cursor"):
+            model.feedback_cursor = {}
+        self._replay()
+
+    def _replay(self) -> None:
+        # Old databases have no events. Never guess which legacy labels are in the JSON.
+        after = self.model.feedback_cursor.get(self._source, 0)
+        for event_id, example in self.storage.pending_examples(after):
+            example["context"] = tuple(example["context"])
+            self.model.learn(**example)
+            self.model.feedback_cursor[self._source] = event_id
+            self._unsaved += 1
 
     @property
     def categories(self) -> list[str]:
@@ -63,37 +79,53 @@ class ModerationService:
     def assess(
         self, chat_id: int, message_id: int, user_id: int | None, user_name: str | None, text: str,
         context: tuple[str, ...] = (),
+        *, review_emoji: bool | str | None = False, opaque_emoji: bool = True,
     ) -> Assessment:
         pred = self.model.predict(text, chat_id, context)
-        decision = decide(pred, self.storage.settings(chat_id, self.categories))
-        a = Assessment(pred, decision)
+        settings = self.storage.settings(chat_id, self.categories)
+        decision = decide(pred, settings)
+        reason = review_emoji if isinstance(review_emoji, str) else None
+        review_emoji = bool(review_emoji) and "spam" in pred.scores
+        # Ordinary decorations must not cancel an independent text action.
+        if not opaque_emoji and decision.action in (Action.DELETE, Action.DELETE_BAN):
+            review_emoji = False
+        if review_emoji:
+            # A custom-glyph message is opaque. Require human review even
+            # if the fallback emoji alone would have triggered deletion.
+            if decision.action == Action.NONE:
+                decision = Decision(Action.ALERT, "spam", pred.scores["spam"].score)
+            else:
+                decision.action = Action.ALERT
+        a = Assessment(pred, decision, emoji_review=review_emoji, emoji_reason=reason)
         if decision.action != Action.NONE:
             a.message_ref = self.storage.save_message(chat_id, message_id, user_id, user_name, text, context)
             self.storage.save_prediction(a.message_ref, pred.to_dict(), decision.action.value)
-            a.alert_id = self.storage.create_alert(a.message_ref, decision.category, decision.score, decision.action.value)
+            a.alert_id = self.storage.create_alert(
+                a.message_ref, decision.category, decision.score, decision.action.value,
+            )
         return a
 
     # learning ----------------------------------------------------------------
-    def feedback(self, message_ref: int, chat_id: int, admin_id: int | None, signal: str, category: str | None) -> str:
+    def feedback(self, message_ref: int, chat_id: int, admin_id: int | None, signal: str, category: str | None, *,
+                 resolution: tuple[int, str] | None = None) -> str:
         """Record an admin signal and learn from it. Returns the label used."""
         weight = SIGNAL_WEIGHTS[signal]
         label = label_for(signal, category)
-        self.storage.add_feedback(message_ref, chat_id, admin_id, signal, label, weight)
         msg = self.storage.message(message_ref)
         chat = self.storage.chat(chat_id)
+        example = None
         if weight > 0 and msg and msg["text"]:
-            self.model.learn(
-                msg["text"],
-                label,
-                weight=weight,
-                chat_id=chat_id,
+            example = dict(
+                text=msg["text"], label=label, weight=weight, chat_id=chat_id,
                 trust=chat["trust"] if chat else 1.0,
                 share=bool(chat["share_to_global"]) if chat else True,
-                context=tuple(c for c in (msg["context"] or "").split(",") if c),
+                context=tuple(filter(None, msg["context"].split(","))),
             )
-            self._unsaved += 1
-            if self.save_path and self._unsaved >= self.save_every:
-                self.save()
+        self.storage.add_feedback(message_ref, chat_id, admin_id, signal, label, weight,
+                                  example=example, resolution=resolution)
+        self._replay()
+        if self.save_path and self._unsaved >= self.save_every:
+            self.save()
         return label
 
     def save(self) -> None:
@@ -154,6 +186,10 @@ class ModerationService:
             f"Автор: {html.escape(user_name or 'неизвестно')}" + (f" · <a href=\"{link}\">сообщение</a>" if link else ""),
             f"<blockquote>{body}</blockquote>",
         ]
+        if a.action_error:
+            lines.append(html.escape(a.action_error[:250]))
+        if a.emoji_review:
+            lines.append("Ручная проверка: " + html.escape(a.emoji_reason or "подозрительное сочетание эмодзи и контакта."))
         decoded, kind = decode(text)
         if kind:
             lines.append(f"Расшифровка: <i>{html.escape(decoded[:600])}</i>")
@@ -180,8 +216,9 @@ class ModerationService:
 
 
 def _parse_threshold(value: str) -> float:
-    v = float(value.replace("%", "").replace(",", "."))
-    if v > 1:
+    value = value.strip()
+    v = float(value.removesuffix("%").replace(",", "."))
+    if value.endswith("%") or v > 1:
         v /= 100
     if not 0 < v <= 1:
         raise ValueError("порог должен быть от 1 до 100")

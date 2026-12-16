@@ -2,13 +2,13 @@
 
     python scripts/export_datasets.py --spam-ru --no-hf      # -> data/spam_tg_train.csv
     python scripts/eval_real_spam.py data/spam_tg_train.csv --toxic data/toxic_2ch_pikabu.csv \
-        --synthetic data/synthetic_spam.csv --start models/model_start.json --save models/model_real.json
+        --synthetic data/synthetic_spam.csv --save models/model_real.json
 
 What it does:
 1. Drops exact duplicates (after normalisation) so the same ad cannot sit in both train and test.
 2. Splits the real data 80/20 (seed 0). The test part is never used for training.
 3. Scores three models on the test part:
-   - the current start model (never saw this data),
+   - an optional external comparison model supplied via --start,
    - the N-gram model retrained on real train + synthetic (weight 0.3) + 2ch/Pikabu toxicity;
      real "not spam" messages are learned as the partial label not_spam (they may still be rude),
    - SGD logistic regression on the same training data and the same lemma/bigram features (baseline).
@@ -144,7 +144,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--toxic", required=True)
     ap.add_argument("--synthetic", required=True)
     ap.add_argument("--synthetic-weight", type=float, default=0.3)
-    ap.add_argument("--start", default="models/model_start.json")
+    ap.add_argument("--start", default=None)
     ap.add_argument("--test-share", type=float, default=0.2)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--limit", type=int, default=0, help="use only this many real rows (quick run)")
@@ -162,7 +162,7 @@ def main(argv: list[str] | None = None) -> None:
         random.Random(args.seed).shuffle(real)
         real = real[: args.limit]
     real_train, real_test = split(real, args.seed, args.test_share)
-    start = NgramModel.load(args.start)
+    start = NgramModel.load(args.start) if args.start else None
     tox_train, tox_test = split(read_rows(args.toxic), args.seed, args.test_share)
     synthetic = read_rows(args.synthetic)
     n_spam = sum(r["label"] == "spam" for r in real)
@@ -182,8 +182,9 @@ def main(argv: list[str] | None = None) -> None:
     def fp_sets(score) -> dict[str, list[float]]:
         return {"2ch": score(tox_ok), "ссылки/работа": score(BENIGN)}
 
-    report("Текущая стартовая модель (синтетика + 2ch, реальных данных не видела)",
-           ngram_scores(start, test_texts), gold, fp_sets(lambda x: ngram_scores(start, x)))
+    if start is not None:
+        report("Внешняя модель (проверьте отсутствие тестовых данных при обучении)",
+               ngram_scores(start, test_texts), gold, fp_sets(lambda x: ngram_scores(start, x)))
 
     def train_rows(real_rows):
         rows = [

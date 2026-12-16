@@ -94,3 +94,46 @@ def test_feedback_learns_with_context():
     for _ in range(3):
         s.feedback(ref, CHAT, 1, "reply_command", "spam")
     assert any(m.ngram == "<first_msg>" for m in s.model.predict("добрый день", CHAT, ("first_msg",)).scores["spam"].matches)
+
+def test_smart_word_and_phrases():
+    m = NgramModel(categories=("spam", "rude"))
+    for _ in range(10):
+        m.learn("самый умный", "rude")
+    assert m.predict("умный дом").scores["rude"].score == 0
+    assert m.predict("самый умный").scores["rude"].score > .5
+    m.set_weight("умный", "rude", .99)
+    assert m.predict("умный").scores["rude"].score > .5
+
+
+def test_masks():
+    from modbot.classifier.model import restore_masks
+    for masked in ("х*й", "х у й", "х\u200bуй", "x#й"):
+        assert restore_masks(masked) == "хуй"
+    assert restore_masks("бл*ть") == "блядь"
+    assert restore_masks("страх йога пизанская башня") == "страх йога пизанская башня"
+
+
+def test_contact_entities():
+    from types import SimpleNamespace as NS
+    from modbot.bot import emoji_contact
+    e = NS(type="custom_emoji")
+    link = NS(type="text_link", url="https://t.me/m/test")
+    msg = NS(entities=[e]*12, text="🌟"*12, caption=None, caption_entities=[])
+    assert not emoji_contact(msg)
+    msg.entities.append(link)
+    assert emoji_contact(msg)
+    msg.entities = [e]
+    msg.text = "🌟 https://t.me/m/test"
+    assert not emoji_contact(msg)
+    msg.entities = []
+    msg.caption_entities = [e]*12
+    msg.caption, msg.text = msg.text, None
+    assert emoji_contact(msg)
+
+
+def test_emoji_manual_review():
+    service = svc()
+    service.update_setting(CHAT, "spam", "auto", "71")
+    for i, text in enumerate(("Спасибо за доклад", "Заработок без вложений, пиши в лс")):
+        a = service.assess(CHAT, 100+i, 55, "A", text, review_emoji=True)
+        assert a.alert_id and a.emoji_review and a.decision.action == Action.ALERT

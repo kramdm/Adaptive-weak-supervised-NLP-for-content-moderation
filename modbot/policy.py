@@ -39,6 +39,19 @@ def decide(prediction: Prediction, settings: dict[str, CategorySettings]) -> Dec
     order = [Action.NONE, Action.ALERT, Action.DELETE, Action.DELETE_BAN]
     best = Decision(Action.NONE, None, 0.0)
     for cat, cs in prediction.scores.items():
+        # A generic reaction is not spam. Specific emoji campaigns are
+        # reviewed separately using the original Telegram entities.
+        if cat == "spam" and cs.matches and all(
+            token in {"<emoji>", "<first_msg>", "<new_member>"}
+            for match in cs.matches for token in match.ngram.split()
+        ) and all(match.source != "manual" for match in cs.matches):
+            continue
+        # Membership alone says nothing about the content of this message.
+        if cs.matches and all(
+            token in {"<first_msg>", "<new_member>"}
+            for match in cs.matches for token in match.ngram.split()
+        ):
+            continue
         s = settings.get(cat, CategorySettings())
         if s.auto_threshold is not None and cs.score >= s.auto_threshold:
             action = s.auto_action

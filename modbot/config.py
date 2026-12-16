@@ -28,9 +28,20 @@ class Settings:
     save_every: int = 20  # save the model after this many learned examples
     moderate_admins: bool = False  # score admins' own messages too (handy for a one-person test)
 
+
     @classmethod
     def from_env(cls, dotenv: str | Path = ".env") -> "Settings":
-        _load_dotenv(Path(dotenv))
+        env = Path(dotenv)
+        if not env.is_absolute():
+            env = Path(__file__).resolve().parents[1] / env
+        _load_dotenv(env)
+
+        def location(key: str, default: str) -> str:
+            value = os.environ.get(key, default)
+            if value == ":memory:":
+                return value
+            return str((env.parent / Path(value).expanduser()).resolve())
+
         token = os.environ.get("BOT_TOKEN", "")
         if not token:
             raise SystemExit("BOT_TOKEN is not set (see .env.example)")
@@ -39,8 +50,8 @@ class Settings:
         return cls(
             bot_token=token,
             bot_admin_ids=ids,
-            database_path=os.environ.get("DATABASE_PATH", "data/modbot.sqlite3"),
-            model_path=os.environ.get("MODEL_PATH", "models/model.json"),
+            database_path=location("DATABASE_PATH", "data/modbot.sqlite3"),
+            model_path=location("MODEL_PATH", "models/model.json"),
             categories=cats,
             moderate_admins=os.environ.get("MODERATE_ADMINS", "0").strip().lower() in ("1", "true", "yes"),
         )

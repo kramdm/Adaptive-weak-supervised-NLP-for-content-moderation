@@ -2,7 +2,7 @@
 
 Feeds fake Telegram updates through the real handlers (aiogram dispatcher) with
 a fake network session that records every API call. Uses the real starting
-model (models/model.json) and a throwaway in-memory database, so nothing on
+model (models/model_start.json) and a throwaway in-memory database, so nothing on
 disk changes. Run it before the demo:
 
     python scripts/e2e_check.py
@@ -21,7 +21,7 @@ sys.path.insert(0, str(ROOT))
 from aiogram.client.session.base import BaseSession  # noqa: E402
 from aiogram.methods import (  # noqa: E402
     AnswerCallbackQuery, BanChatMember, DeleteMessage, EditMessageReplyMarkup,
-    GetChatAdministrators, SendMessage, UnbanChatMember,
+    GetChatMember, GetChatAdministrators, SendMessage, UnbanChatMember,
 )
 from aiogram.types import CallbackQuery, Chat, ChatMemberOwner, Message, Update, User  # noqa: E402
 
@@ -42,6 +42,9 @@ class FakeSession(BaseSession):
 
     async def make_request(self, bot, method, timeout=None):
         self.calls.append(method)
+        if isinstance(method, GetChatMember):
+            from types import SimpleNamespace
+            return SimpleNamespace(can_delete_messages=True)
         if isinstance(method, GetChatAdministrators):
             return [ChatMemberOwner(user=ADMIN, is_anonymous=False)]
         if isinstance(method, SendMessage):
@@ -78,7 +81,7 @@ def msg(mid: int, text: str, user: User = USER, chat: Chat = GROUP, reply_to: Me
 
 async def main() -> int:
     settings = Settings(bot_token="123456:TEST-token-not-real", bot_admin_ids={ADMIN.id},
-                        database_path=":memory:", model_path=str(ROOT / "models" / "model.json"))
+                        database_path=":memory:", model_path=str(ROOT / "models" / "model_start.json"))
     mb = build(settings)
     mb.svc.save_path = None  # never overwrite the real model from this check
     session = FakeSession()
@@ -94,6 +97,20 @@ async def main() -> int:
     def alerts(calls) -> list[SendMessage]:
         return [c for c in calls if isinstance(c, SendMessage) and c.chat_id == ADMIN.id and c.reply_markup]
 
+    await feed(upd(message=msg(900, "/settings", ADMIN)))
+    check("Диагностика до /start", any(isinstance(c, SendMessage) and "в личке: 0" in c.text
+                                        and "Право удаления: есть" in c.text for c in session.take()))
+    private = Chat(id=ADMIN.id, type="private")
+    sample = "Ты тупой дебил, иди отсюда"
+    await feed(upd(message=msg(902, sample)))
+    pending = session.take()
+    check("До /start нет ни доставки, ни удаления", not alerts(pending)
+          and not any(isinstance(c, DeleteMessage) for c in pending)
+          and mb.svc.storage.db.execute("SELECT action FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()[0] == "alert_undelivered")
+    await feed(upd(message=msg(901, "/test тест", ADMIN, private)))
+    session.take()
+    await feed(upd(message=msg(903, sample)))
+    check("/test восстанавливает доставку без /start", bool(alerts(session.take())))
     # 1. admin presses /start in private chat
     await feed(upd(message=msg(1, "/start", ADMIN, Chat(id=ADMIN.id, type="private"))))
     check("/start в личке", any(isinstance(c, SendMessage) for c in session.take()))
@@ -140,13 +157,9 @@ async def main() -> int:
     # 6. "Не нарушение" lowers the score of a similar message
     text = "Пиши в лс, скину конспект"
     before = mb.svc.model.predict(text, GROUP.id).scores["spam"].score
-    await feed(upd(message=msg(20, text)))
-    session.take()
-    ref = mb.svc.storage.save_message(GROUP.id, 20, USER.id, "u", text)
-    aid = mb.svc.storage.create_alert(ref, "spam", before, "alert")
     for i in range(3):
-        mb.svc.storage.resolve_alert(aid, "open", 0)
-        mb.svc.storage._exec("UPDATE alerts SET status='open' WHERE id=?", (aid,))
+        ref = mb.svc.storage.save_message(GROUP.id, 20 + i, USER.id, "u", text)
+        aid = mb.svc.storage.create_alert(ref, "spam", before, "alert")
         await feed(upd(callback_query=CallbackQuery(id=f"ok{i}", from_user=ADMIN, chat_instance="x",
                                                     data=f"m:{aid}:ok")))
     session.take()
